@@ -189,24 +189,28 @@ python sd-scripts/anima_train_network.py \
 
 ---
 
-## Autonomous Remote Training on Vast.ai (Zero-Bandwidth & HF Cache)
+## Autonomous Remote Training on Vast.ai (Pareto-Optimal & Zero-Overhead)
 
 The repository provides an end-to-end autonomous remote training pipeline in [`anima_prep_train.py`](anima_prep_train.py), designed for cost-effective remote execution on Vast.ai (e.g. RTX 5060 Ti 16GB, RTX 4090, RTX 5080).
 
 ### Key Architecture Features:
 
-1. **Cloud-Hosted JIT Compile Cache on Hugging Face:**
+1. **Pareto-Optimal Instance Selection (Price vs. Download Speed):**
+   * Automatically discovers the Pareto frontier balancing price per hour (`$/hr`) and network download throughput (`Mbps`).
+   * A $0.13/hr host with 2,000–6,000 Mbps downloads models in 15 seconds, saving 10 minutes of idle wait time compared to a $0.10/hr host with 100 Mbps—**resulting in a cheaper total run**.
+   * Evaluated by Pareto Utility Score: $\text{Score} = \text{inet\_down (Mbps)} - 2500 \times \text{dph\_total (\$/hr)}$.
+   * Strict safety filter: `inet_down_cost <= 0.005` (eliminating surprise egress/transit charges), `pcie_bw >= 6.0 GB/s`, and `cuda_max_good >= 13.0`.
+   * CLI: `python anima_prep_train.py find-offers` (or omit `--offer-id` in `remote-auto` to auto-pick the #1 Pareto host).
+
+2. **Zero-Overhead Checkpoint Syncing (No Optimizer State Bloat):**
+   * Automatically excludes `--save_state`. LoRA fine-tuning only needs the `.safetensors` files (~44 MB/ckpt). Omitting 2.2 GB of raw optimizer state files (`optimizer.bin`) reduces transfer times from 12 minutes to under 40 seconds.
+   * **Mid-Training Async Syncing:** A background watcher thread detects new checkpoints as each epoch completes, pulling and converting them to ComfyUI format in parallel while training continues. When the final epoch completes, the instance is destroyed within seconds.
+
+3. **Cloud-Hosted JIT Compile Cache on Hugging Face:**
    * Solves the `torch.compile` first-step compilation overhead (~45–60 seconds).
    * Instances automatically restore pre-compiled TorchInductor and Triton cache archives directly from Hugging Face ([`ruwwww/diffusion_loras`](https://huggingface.co/ruwwww/diffusion_loras/blob/main/anima/cache_5060ti/anima_cache.tar.gz)) in **~3 seconds**.
    * **Zero ISP Upload:** Home broadband upload bandwidth is completely bypassed; cache moves cloud-to-cloud via 1 Gbps datacentre links.
-   * **Zero Idle Disk Cost:** You can safely `destroy` remote instances after every run instead of paying monthly disk storage fees.
-
-2. **Zero-Bandwidth Guardrail Filtering:**
-   * Automatically targets host machines with **`inet_down_cost = 0.0`** (100% unmetered/free bandwidth).
-   * Prevents host network transit surcharges (avoiding predatory $40/TB egress fees).
-
-3. **High-Speed CDN Model Provisioning:**
-   * Instances download base models (Anima Base DiT 3.9 GB, Qwen3 text encoder 1.2 GB, Qwen VAE 240 MB) directly from the Hugging Face CDN in **~35 seconds** at ~100 MB/s.
+   * **Zero Idle Disk Cost:** Instances are automatically `destroy`ed after every run instead of paying monthly disk storage fees.
 
 4. **Automated ComfyUI Conversion & Permission Handling:**
    * Automatically pulls finished LoRA checkpoints to local storage, runs `convert_anima_lora_to_comfy.py`, and sets `chmod 664` for seamless ComfyUI web UI inference.
@@ -214,18 +218,20 @@ The repository provides an end-to-end autonomous remote training pipeline in [`a
 ### Quickstart CLI:
 
 ```bash
-# 1. Full Autonomous Flow (Provision -> Wait SSH -> Sync -> Train -> Pull -> ComfyUI Convert -> Destroy)
+# 1. Inspect real-time Pareto-optimal offers:
+python anima_prep_train.py find-offers
+
+# 2. Full Autonomous Flow (auto-picks #1 Pareto-optimal offer, provisions, trains with async sync, converts, and destroys):
 python anima_prep_train.py remote-auto \
   --job-file /path/to/<concept>_<epochs>ep_job.json \
   --concept <concept_name> \
   --epochs <epochs> \
-  --offer-id <vast_offer_id> \
   --image vastai/pytorch \
-  --disk-gb 35 \
+  --disk-gb 30 \
   --rental-type on-demand \
   --finish-action destroy
 
-# 2. Modular Remote Controls
+# 3. Modular Remote Controls
 python anima_prep_train.py remote-start --instance-id <ID>
 python anima_prep_train.py remote-provision --instance-id <ID> --job-file <job.json>
 python anima_prep_train.py remote-train --instance-id <ID> --job-file <job.json>

@@ -143,29 +143,38 @@ Buat atau jalankan watcher script `auto_finish_<concept>.py`:
 
 ---
 
-### Tahap 7: Pelatihan Remote Vast.ai via `anima_prep_train.py` (Opsional)
+### Tahap 7: Pelatihan Remote Vast.ai via `anima_prep_train.py` (Cloud Pareto-Optimal)
 Jika pelatihan dialihkan ke remote instance Vast.ai (misal RTX 5060 Ti / RTX 4090):
-1. **Mode End-to-End Otomatis (`remote-auto`):**
+
+1. **Prinsip Pareto-Optimal (Harga vs. Kecepatan Download):**
+   - Jangan memilih instance hanya berdasarkan harga termurah per jam (`$/hr`). Instance murah dengan bandwidth 100 Mbps akan memakan waktu download 10 menit lebih lama (menambah biaya idle time).
+   - Gunakan evaluasi **Pareto Utility Score**: $\text{Score} = \text{inet\_down (Mbps)} - 2500 \times \text{dph\_total (\$/hr)}$.
+   - Filter ketat: `inet_down_cost <= 0.005` (bebas biaya bandwidth siluman), `pcie_bw >= 6.0 GB/s`, dan `cuda_max_good >= 13.0`.
+   - Cek daftar ranking host Pareto-optimal:
+     ```bash
+     /home/kuroko/.conda/envs/ai/bin/python /mnt/data/finetune-anima/anima_prep_train.py find-offers
+     ```
+
+2. **Zero-Overhead Cloud Invariants:**
+   - **HAPUS `--save_state`:** Jangan pernah simpan optimizer state di cloud. File optimizer `optimizer.bin` berukuran ~320 MB per checkpoint (~2,2 GB total) yang memperlambat transfer hingga 12 menit. Inferensi hanya butuh file `.safetensors` (44 MB).
+   - **Mid-Training Async Checkpoint Syncing:** Script otomatis menarik file `.safetensors` secara paralel saat epoch selesai dan langsung mengonversinya di lokal. Begitu training tuntas, instance langsung dihancurkan dalam hitungan detik (`--finish-action destroy`).
+   - **Pre-compiled Warm Cache:** Cache Inductor/Triton ditarik dari Hugging Face CDN (`ruwwww/diffusion_loras`), menghilangkan jeda kompilasi 10 menit pada step 1.
+
+3. **Mode End-to-End Otomatis (`remote-auto`):**
    ```bash
    /home/kuroko/.conda/envs/ai/bin/python /mnt/data/finetune-anima/anima_prep_train.py remote-auto \
      --job-file /mnt/data/finetune-anima/<concept>_<epochs>ep_job.json \
      --concept <concept> \
      --epochs <epochs> \
-     --offer-id <vast_offer_id> \
-     --image <docker_image> \
-     --disk-gb 40 \
-     --rental-type on-demand
+     --image vastai/pytorch \
+     --disk-gb 30 \
+     --rental-type on-demand \
+     --finish-action destroy
    ```
-   Fitur otomatis ini menangani:
-   - Pembuatan rental instance dengan injeksi kunci SSH lokal (`~/.ssh/id_ed25519.pub`) via `--onstart-cmd`.
-   - Polling status hingga instance siap dan koneksi SSH terverifikasi.
-   - Provisioning remote: pembuatan symlink kompatibilitas path (`/mnt/data/finetune-anima -> /workspace/finetune-anima`).
-   - Sync `sd-scripts`, dataset, dan model base via `rsync`.
-   - Eksekusi pelatihan remote dengan logging.
-   - Penarikan checkpoint LoRA ke lokal dan auto-konversi ke `/home/kuroko/ComfyUI/models/loras/` dengan `chmod 664`.
-   - Auto-destroy instance setelah selesai untuk menghemat credit Vast.
+   *(Catatan: Opsi `--offer-id` bersifat opsional. Jika diabaikan, script otomatis memilih penawaran peringkat #1 dari Pareto frontier).*
 
-2. **Perintah Kontrol Remote Modular:**
+4. **Perintah Kontrol Remote Modular:**
+   - Cari penawaran terbaik: `python anima_prep_train.py find-offers`
    - Tunggu instance siap: `python anima_prep_train.py remote-wait --instance-id <ID>`
    - Sync dataset & model: `python anima_prep_train.py remote-provision --instance-id <ID> --job-file <PATH>`
    - Jalankan training: `python anima_prep_train.py remote-train --instance-id <ID> --job-file <PATH> [--background]`

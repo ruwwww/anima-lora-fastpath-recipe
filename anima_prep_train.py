@@ -36,6 +36,7 @@ import shutil
 import sqlite3
 import argparse
 import subprocess
+import threading
 from datetime import datetime, timezone
 
 # Invariants & Paths
@@ -240,7 +241,6 @@ def create_job_json(concept: str, repeats: int, epochs: int, total_images: int =
             "--optimizer_args", "weight_decay=0.01", "decouple=True", "use_bias_correction=True", "d_coef=1.0",
             f"--max_train_epochs={epochs}",
             "--save_every_n_epochs=2",
-            "--save_state",
             "--mixed_precision=bf16",
             "--save_precision=bf16",
             "--seed=2026",
@@ -383,6 +383,86 @@ def _load_job_inputs(job_path: str):
     if errors.returncode:
         raise ValueError(f"job input preflight failed: {errors.stdout.strip() or errors.stderr.strip()}")
     return job
+
+
+def find_pareto_optimal_offers(gpu_name: str = "RTX_5060_Ti", max_dph: float = 0.25, max_bw_cost: float = 0.005) -> list[dict]:
+    """Find Pareto-optimal Vast.ai offers balancing price ($/hr) and internet download speed (Mbps).
+    
+    Filters out offers with:
+    - Low reliability (< 0.95)
+    - Low PCIe bandwidth (< 6.0 GB/s)
+    - Obsolete driver / CUDA (< 13.0)
+    - High bandwidth cost (> max_bw_cost, default 0.005 = ~$5/TB)
+    
+    A candidate A dominates B if:
+      price(A) <= price(B) AND speed(A) >= speed(B) with at least one strictly better.
+    
+    Pareto frontier offers are ranked by Pareto utility score:
+      Score = speed_mbps - 2500.0 * dph_total
+      (meaning $0.04/hr price difference is equivalent to 100 Mbps download speed).
+    """
+    cmd = [
+        "vastai", "search", "offers",
+        f"gpu_name={gpu_name} rented=False num_gpus=1 dph<{max_dph} inet_down_cost<={max_bw_cost}",
+        "-o", "dph", "--raw"
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"vastai search offers failed: {res.stderr}")
+    try:
+        offers = json.loads(res.stdout)
+    except Exception as e:
+        raise RuntimeError(f"Failed to parse vastai search results: {e}")
+        
+    candidates = []
+    for o in offers:
+        if o.get("reliability", 0) < 0.95:
+            continue
+        if o.get("pcie_bw", 0) < 6.0:
+            continue
+        if o.get("cuda_max_good", 0) < 13.0:
+            continue
+        candidates.append(o)
+        
+    pareto_frontier = []
+    for c in candidates:
+        dph_c = c.get("dph_total", 999.0)
+        speed_c = c.get("inet_down", 0.0)
+        dominated = False
+        for other in candidates:
+            if other["id"] == c["id"]:
+                continue
+            dph_o = other.get("dph_total", 999.0)
+            speed_o = other.get("inet_down", 0.0)
+            if dph_o <= dph_c and speed_o >= speed_c and (dph_o < dph_c or speed_o > speed_c):
+                dominated = True
+                break
+        if not dominated:
+            pareto_frontier.append(c)
+            
+    pareto_frontier.sort(key=lambda o: o.get("inet_down", 0.0) - 2500.0 * o.get("dph_total", 0.0), reverse=True)
+    return pareto_frontier
+
+
+def print_pareto_offers(gpu_name: str = "RTX_5060_Ti", max_dph: float = 0.25):
+    offers = find_pareto_optimal_offers(gpu_name=gpu_name, max_dph=max_dph)
+    if not offers:
+        print(f"[-] No Pareto-optimal offers found for {gpu_name}.")
+        return
+    print(f"\n[+] Found {len(offers)} Pareto-optimal offers on the frontier for {gpu_name}:")
+    print(f"{'#':<3} {'Offer ID':<10} {'Price ($/hr)':<14} {'Inet Down':<14} {'PCIe BW':<10} {'CUDA':<6} {'BW Cost/TB':<12} {'Location':<18} {'Score':<8}")
+    print("-" * 95)
+    for idx, o in enumerate(offers):
+        oid = o["id"]
+        dph = o.get("dph_total", 0.0)
+        speed = o.get("inet_down", 0.0)
+        pcie = o.get("pcie_bw", 0.0)
+        cuda = o.get("cuda_max_good", 0.0)
+        cost = o.get("inet_down_cost", 0.0) * 1024
+        loc = o.get("geolocation", "Unknown")[:16]
+        score = speed - 2500.0 * dph
+        print(f"#{idx+1:<2} {oid:<10} ${dph:<13.4f} {speed:<10.1f} Mbps {pcie:<6.1f} GB/s {cuda:<6.1f} ${cost:<10.2f} {loc:<18} {score:<8.1f}")
+    print()
 
 
 def _get_ssh_key_paths() -> tuple[str, str]:
@@ -620,8 +700,30 @@ def remote_provision(instance_id: int, job_path: str, sync_cache: bool = True):
     print("[+] Remote provisioning complete!")
 
 
-def remote_train(instance_id: int, job_path: str, background: bool = False):
-    """Launch training on the remote instance."""
+def _convert_single_checkpoint(src_path: str, concept: str):
+    """Convert a single sd-scripts LoRA safetensors to ComfyUI format with chmod 664."""
+    if not os.path.exists(src_path) or src_path.endswith("_comfy.safetensors"):
+        return
+    fname = os.path.basename(src_path)
+    if "00000" in fname or "epoch" in fname:
+        m = re.search(r"(?:epoch-?0*|00000)(\d+)", fname)
+        ep = int(m.group(1)) if m else "x"
+        dest_name = f"{concept}_ep{ep}_comfy.safetensors"
+    else:
+        dest_name = f"{concept}_final_comfy.safetensors"
+    dst = os.path.join(COMFY_LORA_DIR, dest_name)
+    try:
+        print(f"[*] Converting {fname} -> {dest_name}...")
+        subprocess.run([PYTHON_BIN, CONVERT_SCRIPT, src_path, dst], check=True, capture_output=True)
+        os.chmod(dst, 0o664)
+        print(f"[+] Converted for ComfyUI: {dst} (chmod 664)")
+    except Exception as e:
+        print(f"[!] Warning: conversion of {fname} failed: {e}")
+
+
+def remote_train(instance_id: int, job_path: str, background: bool = False,
+                 async_pull_concept: str | None = None, epochs: int | None = None):
+    """Launch training on the remote instance, with optional background checkpoint sync."""
     job = _load_job_inputs(job_path)
     job_id = job["job_id"]
     
@@ -641,7 +743,39 @@ def remote_train(instance_id: int, job_path: str, background: bool = False):
         remote_ssh(instance_id, tmux_cmd, stream=True)
         print(f"[+] Training running in remote tmux session `train_{job_id}`.")
         print(f"[*] Monitor logs: python anima_prep_train.py remote-ssh --instance-id {instance_id} --cmd 'tail -f {log_file}'")
-    else:
+        return
+
+    # Start mid-training async checkpoint watcher thread if concept is specified
+    stop_event = threading.Event()
+    puller_thread = None
+    if async_pull_concept and epochs:
+        local_dir = os.path.join(WORKSPACE_DIR, "output_lora", f"{async_pull_concept}_{epochs}ep")
+        os.makedirs(local_dir, exist_ok=True)
+        def _puller():
+            seen = set()
+            while not stop_event.is_set():
+                stop_event.wait(25)
+                if stop_event.is_set():
+                    break
+                try:
+                    rc, out, _ = remote_ssh(instance_id, f"ls -1 /workspace/finetune-anima/output_lora/{async_pull_concept}_{epochs}ep/*.safetensors 2>/dev/null", stream=False)
+                    if rc == 0 and out.strip():
+                        files = [f.strip() for f in out.strip().splitlines() if f.strip() and not f.endswith("_comfy.safetensors")]
+                        for rf in files:
+                            fname = os.path.basename(rf)
+                            if fname not in seen:
+                                ldest = os.path.join(local_dir, fname)
+                                print(f"\n[Mid-Training Sync] New checkpoint detected on remote: {fname}. Pulling in background...")
+                                remote_sync_from(instance_id, rf, ldest)
+                                seen.add(fname)
+                                _convert_single_checkpoint(ldest, async_pull_concept)
+                except Exception:
+                    pass
+
+        puller_thread = threading.Thread(target=_puller, daemon=True)
+        puller_thread.start()
+
+    try:
         ret, _, _ = remote_ssh(instance_id, run_cmd, stream=True)
         if ret != 0:
             raise RuntimeError(f"Remote training failed with exit code {ret}")
@@ -652,6 +786,10 @@ def remote_train(instance_id: int, job_path: str, background: bool = False):
             remote_upload_cache_to_hf(instance_id)
         except Exception as e:
             print(f"[!] Warning: HF cache upload failed: {e}")
+    finally:
+        stop_event.set()
+        if puller_thread:
+            puller_thread.join(timeout=5)
 
 
 def remote_upload_cache_to_hf(instance_id: int):
@@ -691,18 +829,7 @@ def remote_pull_checkpoints(instance_id: int, concept: str, epochs: int, convert
         ckpts = sorted(glob.glob(os.path.join(local_out_dir, "*.safetensors")))
         ckpts = [c for c in ckpts if not c.endswith("_comfy.safetensors")]
         for c in ckpts:
-            fname = os.path.basename(c)
-            if "00000" in fname or "epoch" in fname:
-                m = re.search(r"(?:epoch-?0*|00000)(\d+)", fname)
-                ep = int(m.group(1)) if m else "x"
-                dest_name = f"{concept}_ep{ep}_comfy.safetensors"
-            else:
-                dest_name = f"{concept}_final_comfy.safetensors"
-            dst = os.path.join(COMFY_LORA_DIR, dest_name)
-            print(f"[*] Converting {fname} -> {dest_name}...")
-            subprocess.run([PYTHON_BIN, CONVERT_SCRIPT, c, dst], check=True)
-            os.chmod(dst, 0o664)
-            print(f"[+] Ready in ComfyUI: {dst}")
+            _convert_single_checkpoint(c, concept)
         print("[+] All checkpoints converted and ready for ComfyUI inference!")
 
 
@@ -743,10 +870,7 @@ def remote_run(job_path: str, rental_type: str, bucket_prefix: str, offer_id: in
         raise ValueError("checkpoint steps and disk size must be positive; retry count cannot be negative")
         
     job = _load_job_inputs(job_path)
-    argv = list(job["trainer_argv"])
-    for flag in ("--save_state",):
-        if flag not in argv:
-            argv.append(flag)
+    argv = [a for a in job["trainer_argv"] if a != "--save_state"]
     for prefix in ("--save_every_n_steps=", "--save_every_n_steps"):
         argv = [a for a in argv if not a.startswith(prefix)]
     argv.append(f"--save_every_n_steps={checkpoint_steps}")
@@ -798,16 +922,28 @@ def remote_run(job_path: str, rental_type: str, bucket_prefix: str, offer_id: in
     return run
 
 
-def remote_auto(job_path: str, rental_type: str, offer_id: int, image: str, disk_gb: int,
+def remote_auto(job_path: str, rental_type: str, offer_id: int | None, image: str, disk_gb: int,
                 concept: str, epochs: int, max_bid: float | None = None, checkpoint_steps: int = 200,
                 max_retries: int = 5, finish_action: str = "stop"):
-    """Execute complete autonomous Vast remote training pipeline."""
+    """Execute complete autonomous Vast remote training pipeline with Pareto auto-selection & async sync."""
+    if offer_id is None:
+        print("[*] No offer ID specified. Searching for Pareto-optimal Vast.ai offers...")
+        offers = find_pareto_optimal_offers()
+        if not offers:
+            raise RuntimeError("No Pareto-optimal RTX 5060 Ti offers found on Vast.ai meeting criteria.")
+        best = offers[0]
+        offer_id = best["id"]
+        dph = best.get("dph_total", 0.0)
+        speed = best.get("inet_down", 0.0)
+        loc = best.get("geolocation", "Unknown")
+        print(f"[+] Auto-selected top Pareto-optimal offer #{offer_id} (${dph:.4f}/hr, {speed:.1f} Mbps, Loc: {loc})")
+
     run = remote_run(job_path, rental_type, "direct", offer_id, image, disk_gb, max_bid,
                      checkpoint_steps, max_retries)
     instance_id = run["instance_id"]
     try:
         remote_provision(instance_id, job_path)
-        remote_train(instance_id, job_path, background=False)
+        remote_train(instance_id, job_path, background=False, async_pull_concept=concept, epochs=epochs)
         remote_pull_checkpoints(instance_id, concept, epochs, convert=True)
         print(f"[+] Autonomous remote training pipeline complete for {concept}!")
     finally:
@@ -933,11 +1069,17 @@ def main():
     p_remote_ssh.add_argument("--instance-id", type=int, required=True)
     p_remote_ssh.add_argument("--cmd", required=True, help="Command to run on instance")
 
+    # Pareto offers finder
+    p_find = subparsers.add_parser("find-offers", help="Search and rank Pareto-optimal Vast.ai offers")
+    p_find.add_argument("--gpu-name", default="RTX_5060_Ti", help="GPU name to search (default: RTX_5060_Ti)")
+    p_find.add_argument("--max-dph", type=float, default=0.25, help="Maximum price per hour (default: 0.25)")
+    p_find.add_argument("--max-bw-cost", type=float, default=0.005, help="Maximum download bandwidth cost ($/GB, default: 0.005)")
+
     p_remote_auto = subparsers.add_parser("remote-auto", help="End-to-end autonomous remote training")
     p_remote_auto.add_argument("--job-file", required=True)
     p_remote_auto.add_argument("--concept", required=True)
     p_remote_auto.add_argument("--epochs", type=int, required=True)
-    p_remote_auto.add_argument("--offer-id", type=int, required=True)
+    p_remote_auto.add_argument("--offer-id", type=int, default=None, help="Vast offer ID (omit to auto-pick Pareto-optimal offer)")
     p_remote_auto.add_argument("--image", required=True)
     p_remote_auto.add_argument("--disk-gb", type=int, required=True)
     p_remote_auto.add_argument("--rental-type", choices=("on-demand", "interruptible"), default="on-demand")
@@ -976,6 +1118,8 @@ def main():
         job_path, job_id = create_job_json(args.concept, args.repeats, args.epochs, total_images=count)
         submit_job(job_path)
         watch_and_convert(job_id, args.concept, args.epochs)
+    elif args.command == "find-offers":
+        print_pareto_offers(args.gpu_name, args.max_dph)
     elif args.command == "remote-run":
         remote_run(args.job_file, args.rental_type, args.storage_prefix, args.offer_id,
                    args.image, args.disk_gb, args.max_bid, args.checkpoint_steps,
