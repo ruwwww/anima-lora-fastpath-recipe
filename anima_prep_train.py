@@ -399,7 +399,7 @@ def _get_instance_info(instance_id: int) -> dict:
     return _vast(["show", "instance", str(instance_id)], json_output=True)
 
 
-def wait_for_instance(instance_id: int, timeout_sec: int = 600, poll_sec: int = 10) -> dict:
+def wait_for_instance(instance_id: int, timeout_sec: int = 1200, poll_sec: int = 10) -> dict:
     """Poll until instance is running and confirmed accessible via SSH."""
     print(f"[*] Waiting for Vast instance {instance_id} to be running and SSH reachable...")
     deadline = time.time() + timeout_sec
@@ -479,7 +479,7 @@ def remote_sync_to(instance_id: int, local_src: str, remote_dst: str, excludes: 
     print(f"[+] Sync to instance complete.")
 
 
-def remote_sync_from(instance_id: int, remote_src: str, local_dst: str):
+def remote_sync_from(instance_id: int, remote_src: str, local_dst: str, excludes: list[str] | None = None):
     """Sync remote files or directory back to local via rsync over SSH."""
     info = _get_instance_info(instance_id)
     ssh_host = info.get("ssh_host")
@@ -489,7 +489,11 @@ def remote_sync_from(instance_id: int, remote_src: str, local_dst: str):
     priv_key, _ = _get_ssh_key_paths()
     os.makedirs(local_dst, exist_ok=True)
     ssh_opt = f"ssh -p {ssh_port} -i {priv_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
-    cmd = ["rsync", "-avz", "--partial", "--progress", "-e", ssh_opt, f"root@{ssh_host}:{remote_src}", local_dst]
+    cmd = ["rsync", "-avz", "--partial", "--progress"]
+    if excludes:
+        for ex in excludes:
+            cmd.extend(["--exclude", ex])
+    cmd.extend(["-e", ssh_opt, f"root@{ssh_host}:{remote_src}", local_dst])
     print(f"[*] rsync: root@{ssh_host}:{remote_src} -> {local_dst}")
     res = subprocess.run(cmd)
     if res.returncode != 0:
@@ -680,7 +684,7 @@ def remote_pull_checkpoints(instance_id: int, concept: str, epochs: int, convert
     os.makedirs(local_out_dir, exist_ok=True)
     
     print(f"[*] Pulling checkpoints from instance {instance_id}...")
-    remote_sync_from(instance_id, remote_out_dir, local_out_dir)
+    remote_sync_from(instance_id, remote_out_dir, local_out_dir, excludes=["*-state", "*-state/**"])
     
     if convert:
         print("[*] Converting pulled checkpoints to ComfyUI format...")
@@ -784,6 +788,10 @@ def remote_run(job_path: str, rental_type: str, bucket_prefix: str, offer_id: in
     if instance_id is None:
         raise RuntimeError(f"Vast create response did not include new_contract: {instance_response!r}")
     run["instance_id"] = int(instance_id)
+    try:
+        _vast(["attach", "ssh", str(instance_id), pub_path])
+    except Exception as e:
+        print(f"[!] Warning: vast attach ssh returned: {e}")
     run["status"] = "created"
     _save_remote_manifest(run_path, run)
     print(f"[+] Created Vast instance {run['instance_id']}; run record: {run_path}")
