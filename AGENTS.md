@@ -159,6 +159,17 @@ Jika pelatihan dialihkan ke remote instance Vast.ai (misal RTX 5060 Ti / RTX 409
    - **HAPUS `--save_state`:** Jangan pernah simpan optimizer state di cloud. File optimizer `optimizer.bin` berukuran ~320 MB per checkpoint (~2,2 GB total) yang memperlambat transfer hingga 12 menit. Inferensi hanya butuh file `.safetensors` (44 MB).
    - **Mid-Training Async Checkpoint Syncing:** Script otomatis menarik file `.safetensors` secara paralel saat epoch selesai dan langsung mengonversinya di lokal. Begitu training tuntas, instance langsung dihancurkan dalam hitungan detik (`--finish-action destroy`).
    - **Pre-compiled Warm Cache:** Cache Inductor/Triton ditarik dari Hugging Face CDN (`ruwwww/diffusion_loras`), menghilangkan jeda kompilasi 10 menit pada step 1.
+   - **Local Pre-Caching (`precache-local` & Skip VAE/Text Encoder):**
+     Jalankan pre-caching lokal sebelum provisioning cloud:
+     ```bash
+     /home/kuroko/.conda/envs/ai/bin/python /mnt/data/finetune-anima/anima_prep_train.py precache-local \
+       --job-file /mnt/data/finetune-anima/<concept>_<epochs>ep_job.json \
+       --te-variants 16
+     ```
+     Ini menghasilkan file `*_anima.npz` (latents VAE) dan `*_anima_te.npz` (multi-variant Qwen3 text embeddings) secara lokal. Job JSON otomatis disuntik flag `--skip_vae` dan `--skip_text_encoder`.
+     Akibatnya: Instance cloud **TIDAK PERLU** download Qwen3 (1.2 GB) maupun VAE (240 MB). Cloud HANYA mengunduh model DiT base (`anima-base-v1.0.safetensors`)!
+   - **Custom Pre-baked Docker Image (`ghcr.io/ruwwww/anima-fastpath:latest`):**
+     Gunakan image pre-baked ini (berisi torch 2.13.0+cu130, diffusers, prodigyopt, rsync, tmux, path symlinks). Startup container instan tanpa `pip install` berulang.
 
 3. **Mode End-to-End Otomatis (`remote-auto`):**
    ```bash
@@ -166,7 +177,7 @@ Jika pelatihan dialihkan ke remote instance Vast.ai (misal RTX 5060 Ti / RTX 409
      --job-file /mnt/data/finetune-anima/<concept>_<epochs>ep_job.json \
      --concept <concept> \
      --epochs <epochs> \
-     --image vastai/pytorch \
+     --image ghcr.io/ruwwww/anima-fastpath:latest \
      --disk-gb 30 \
      --rental-type on-demand \
      --finish-action destroy
@@ -174,6 +185,7 @@ Jika pelatihan dialihkan ke remote instance Vast.ai (misal RTX 5060 Ti / RTX 409
    *(Catatan: Opsi `--offer-id` bersifat opsional. Jika diabaikan, script otomatis memilih penawaran peringkat #1 dari Pareto frontier).*
 
 4. **Perintah Kontrol Remote Modular:**
+   - Pre-cache lokal: `python anima_prep_train.py precache-local --job-file <PATH>`
    - Cari penawaran terbaik: `python anima_prep_train.py find-offers`
    - Tunggu instance siap: `python anima_prep_train.py remote-wait --instance-id <ID>`
    - Sync dataset & model: `python anima_prep_train.py remote-provision --instance-id <ID> --job-file <PATH>`

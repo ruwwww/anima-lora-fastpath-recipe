@@ -48,7 +48,13 @@ def extract_path_arguments(argv: Sequence[str]) -> dict[str, str]:
 
 def validate_input_paths(argv: Sequence[str]) -> list[str]:
     errors = []
+    skip_vae = "--skip_vae" in argv
+    skip_te = "--skip_text_encoder" in argv
     for name, raw_path in extract_path_arguments(argv).items():
+        if name == "vae" and skip_vae:
+            continue
+        if name in ("qwen3", "text_encoder") and skip_te:
+            continue
         path = Path(raw_path).expanduser()
         if name in _DIRECTORY_FLAGS:
             valid = path.is_dir()

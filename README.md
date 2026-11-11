@@ -215,23 +215,35 @@ The repository provides an end-to-end autonomous remote training pipeline in [`a
 4. **Automated ComfyUI Conversion & Permission Handling:**
    * Automatically pulls finished LoRA checkpoints to local storage, runs `convert_anima_lora_to_comfy.py`, and sets `chmod 664` for seamless ComfyUI web UI inference.
 
+5. **Zero Cloud Redundancy (Local Pre-Caching & Skip VAE/Text Encoder):**
+   * Eliminates cloud downloads of Qwen3 (1.2 GB) and VAE (240 MB) completely.
+   * `python anima_prep_train.py precache-local --job-file <job.json>` generates `*_anima.npz` (latents) and `*_anima_te.npz` (multi-variant caption embeddings) locally.
+   * Remote training starts with `--skip_vae --skip_text_encoder`: the remote instance **only downloads the DiT base model (`anima-base-v1.0.safetensors`)**, slashing provisioning bandwidth and freeing GPU VRAM.
+
+6. **Pre-baked Fastpath Docker Image (`ghcr.io/ruwwww/anima-fastpath:latest`):**
+   * Includes PyTorch 2.13.0+cu130, diffusers, prodigyopt, rsync, tmux, and path compatibility symlinks.
+   * Eliminates the 3–5 minute startup package installation phase on newly rented Vast.ai instances.
+
 ### Quickstart CLI:
 
 ```bash
-# 1. Inspect real-time Pareto-optimal offers:
+# 1. Pre-cache latents and Qwen3 text embeddings locally (saves 1.44 GB cloud downloads):
+python anima_prep_train.py precache-local --job-file /path/to/<concept>_<epochs>ep_job.json --te-variants 16
+
+# 2. Inspect real-time Pareto-optimal offers:
 python anima_prep_train.py find-offers
 
-# 2. Full Autonomous Flow (auto-picks #1 Pareto-optimal offer, provisions, trains with async sync, converts, and destroys):
+# 3. Full Autonomous Flow (auto-picks #1 Pareto-optimal offer, provisions, trains with async sync, converts, and destroys):
 python anima_prep_train.py remote-auto \
   --job-file /path/to/<concept>_<epochs>ep_job.json \
   --concept <concept_name> \
   --epochs <epochs> \
-  --image vastai/pytorch \
+  --image ghcr.io/ruwwww/anima-fastpath:latest \
   --disk-gb 30 \
   --rental-type on-demand \
   --finish-action destroy
 
-# 3. Modular Remote Controls
+# 4. Modular Remote Controls
 python anima_prep_train.py remote-start --instance-id <ID>
 python anima_prep_train.py remote-provision --instance-id <ID> --job-file <job.json>
 python anima_prep_train.py remote-train --instance-id <ID> --job-file <job.json>

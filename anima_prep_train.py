@@ -50,6 +50,12 @@ LS_MEDIA_DIR = "/mnt/data/label-studio/data/media"
 COMFY_LORA_DIR = "/home/kuroko/ComfyUI/models/loras"
 CONVERT_SCRIPT = "/mnt/data/finetune-anima/sd-scripts/networks/convert_anima_lora_to_comfy.py"
 TAGGER_SCRIPT = "/mnt/data/finetune-anima/sd-scripts/finetune/tag_images_by_wd14_tagger.py"
+PRECACHE_SCRIPT = "/mnt/data/finetune-anima/sd-scripts/anima_precache.py"
+
+# Pre-baked remote image (torch 2.13.0+cu130, py3.10, all trainer deps, rsync/tmux, path symlinks).
+# Built by .github/workflows/docker-image.yml in ruwwww/anima-lora-fastpath-recipe.
+DEFAULT_REMOTE_IMAGE = "ghcr.io/ruwwww/anima-fastpath:latest"
+PRECACHE_FLAGS = ("--skip_vae", "--skip_text_encoder")
 
 BASE_DIT = "/home/kuroko/ComfyUI/models/diffusion_models/anima-base-v1.0.safetensors"
 QWEN3_ENCODER = "/mnt/data/models/text_encoders/qwen_3_06b_base.safetensors"
@@ -296,6 +302,48 @@ def submit_job(job_path: str):
         print(f"[-] Submission failed: {res.stderr}")
         sys.exit(res.returncode)
     print(f"[+] Job submitted successfully!")
+
+
+def precache_local(job_path: str, te_variants: int = 16, update_job: bool = True) -> str:
+    """Encode VAE latents + Qwen3 TE outputs locally so remote runs can use --skip_vae --skip_text_encoder.
+
+    Uses the job's own trainer_argv (same dataset config / caption options / bucket settings), so cache keys match
+    exactly what the trainer will look up. Caption shuffle + tag dropout are preserved via N cached caption variants.
+    """
+    with open(job_path, encoding="utf-8") as f:
+        job = json.load(f)
+    base_argv = [a for a in job["trainer_argv"] if a not in PRECACHE_FLAGS]
+    cmd = [PYTHON_BIN, PRECACHE_SCRIPT, *base_argv, f"--te_variants={te_variants}"]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = SD_SCRIPTS_DIR
+    print(f"[*] Pre-caching latents + Qwen3 outputs locally for {job['job_id']} ({te_variants} caption variants)...")
+    t0 = time.time()
+    res = subprocess.run(cmd, cwd=SD_SCRIPTS_DIR, env=env)
+    if res.returncode != 0:
+        raise RuntimeError(f"anima_precache.py failed with exit code {res.returncode}")
+
+    dataset_cfg = next((a.split("=", 1)[1] for a in base_argv if a.startswith("--dataset_config=")), None)
+    if dataset_cfg:
+        data_root = os.path.dirname(dataset_cfg)
+        lat = glob.glob(os.path.join(data_root, "**", "*_anima.npz"), recursive=True)
+        te = glob.glob(os.path.join(data_root, "**", "*_anima_te.npz"), recursive=True)
+        size_mb = sum(os.path.getsize(p) for p in lat + te) / 1e6
+        print(f"[+] Pre-cache ready in {time.time() - t0:.0f}s: {len(lat)} latent + {len(te)} TE files ({size_mb:.1f} MB)")
+
+    if update_job:
+        argv = list(job["trainer_argv"])
+        for flag in PRECACHE_FLAGS:
+            if flag not in argv:
+                argv.append(flag)
+        job["trainer_argv"] = argv
+        with open(job_path, "w", encoding="utf-8") as f:
+            json.dump(job, f, indent=2)
+        print(f"[+] Job {job_path} now uses {' '.join(PRECACHE_FLAGS)} (remote skips VAE + Qwen3 download/load)")
+    return job_path
+
+
+def _job_flags(job: dict) -> set:
+    return {a.split("=", 1)[0] for a in job.get("trainer_argv", []) if a.startswith("--")}
 
 
 def watch_and_convert(job_id: str, concept: str, epochs: int):
@@ -610,9 +658,13 @@ def remote_provision(instance_id: int, job_path: str, sync_cache: bool = True):
     remote_sync_to(instance_id, f"{SD_SCRIPTS_DIR}/", "/workspace/finetune-anima/sd-scripts/",
                    excludes=[".git", "__pycache__", "*.pyc"])
     
-    print("[*] Ensuring required python packages on remote...")
-    pip_cmd = "pip install -q torchvision opencv-python-headless ftfy sentencepiece accelerate transformers diffusers prodigyopt toml voluptuous einops rich safetensors imagesize bitsandbytes huggingface_hub"
-    remote_ssh(instance_id, pip_cmd, stream=True)
+    _, baked_out, _ = remote_ssh(instance_id, "test -f /opt/anima-fastpath/READY && echo BAKED_IMAGE || echo PLAIN_IMAGE", stream=False)
+    if "BAKED_IMAGE" in baked_out:
+        print("[+] Pre-baked anima-fastpath image detected: skipping pip install.")
+    else:
+        print("[*] Ensuring required python packages on remote...")
+        pip_cmd = "pip install -q torchvision opencv-python-headless ftfy sentencepiece accelerate transformers diffusers prodigyopt toml voluptuous einops rich safetensors imagesize bitsandbytes huggingface_hub"
+        remote_ssh(instance_id, pip_cmd, stream=True)
     
     print("[*] Syncing job JSON to remote...")
     remote_sync_to(instance_id, job_path, f"/workspace/finetune-anima/{os.path.basename(job_path)}")
@@ -630,28 +682,42 @@ def remote_provision(instance_id: int, job_path: str, sync_cache: bool = True):
         remote_sync_to(instance_id, f"{cfg_dir}/", f"/workspace/finetune-anima/{concept_dir_name}/")
         
     # Check if models exist on remote
-    check_models = (
-        f"test -f {BASE_DIT} && test -f {QWEN3_ENCODER} && test -f {QWEN_VAE} && echo models_present || echo models_missing"
-    )
+    skip_vae = "--skip_vae" in job.get("trainer_argv", [])
+    skip_te = "--skip_text_encoder" in job.get("trainer_argv", [])
+
+    required_models = [BASE_DIT]
+    if not skip_te:
+        required_models.append(QWEN3_ENCODER)
+    if not skip_vae:
+        required_models.append(QWEN_VAE)
+
+    check_models = " && ".join(f"test -f {m}" for m in required_models) + " && echo models_present || echo models_missing"
     _, out, _ = remote_ssh(instance_id, check_models, stream=False)
     if "models_missing" in out:
-        print("[*] Base models missing on remote. Downloading directly on remote instance from HuggingFace CDN...")
-        remote_ssh(instance_id, f"mkdir -p $(dirname {BASE_DIT}) $(dirname {QWEN3_ENCODER}) $(dirname {QWEN_VAE})", stream=False)
-        dl_cmd = (
-            f"test -f {BASE_DIT} || wget -q --show-progress -c https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/diffusion_models/anima-base-v1.0.safetensors -O {BASE_DIT}\n"
-            f"test -f {QWEN3_ENCODER} || wget -q --show-progress -c https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/text_encoders/qwen_3_06b_base.safetensors -O {QWEN3_ENCODER}\n"
-            f"test -f {QWEN_VAE} || wget -q --show-progress -c https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/vae/qwen_image_vae.safetensors -O {QWEN_VAE}\n"
-        )
+        print(f"[*] Required base models missing on remote (skip_vae={skip_vae}, skip_te={skip_te}). Downloading from HuggingFace CDN...")
+        dirs_to_make = " ".join(f"$(dirname {m})" for m in required_models)
+        remote_ssh(instance_id, f"mkdir -p {dirs_to_make}", stream=False)
+        dl_cmds = [
+            f"test -f {BASE_DIT} || wget -q --show-progress -c https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/diffusion_models/anima-base-v1.0.safetensors -O {BASE_DIT}"
+        ]
+        if not skip_te:
+            dl_cmds.append(
+                f"test -f {QWEN3_ENCODER} || wget -q --show-progress -c https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/text_encoders/qwen_3_06b_base.safetensors -O {QWEN3_ENCODER}"
+            )
+        if not skip_vae:
+            dl_cmds.append(
+                f"test -f {QWEN_VAE} || wget -q --show-progress -c https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/vae/qwen_image_vae.safetensors -O {QWEN_VAE}"
+            )
+        dl_cmd = "\n".join(dl_cmds) + "\n"
         ret, _, _ = remote_ssh(instance_id, dl_cmd, stream=True)
         if ret != 0:
             print("[!] Hugging Face download failed; falling back to local rsync...")
-            remote_sync_to(instance_id, BASE_DIT, BASE_DIT)
-            remote_sync_to(instance_id, QWEN3_ENCODER, QWEN3_ENCODER)
-            remote_sync_to(instance_id, QWEN_VAE, QWEN_VAE)
+            for m in required_models:
+                remote_sync_to(instance_id, m, m)
         else:
             print("[+] Base models downloaded successfully on remote instance.")
     else:
-        print("[+] Base models already present on remote instance.")
+        print(f"[+] Required base models already present on remote instance (skip_vae={skip_vae}, skip_te={skip_te}).")
 
     if sync_cache:
         # Check if pre-compiled cache exists on Hugging Face (zero local ISP upload)
@@ -1032,7 +1098,7 @@ def main():
     p_remote.add_argument("--rental-type", choices=("on-demand", "interruptible"), required=True)
     p_remote.add_argument("--storage-prefix", default="direct", help="Storage mode: 'direct' (SSH/rsync) or an s3:// URI")
     p_remote.add_argument("--offer-id", type=int, required=True, help="Vast offer ID")
-    p_remote.add_argument("--image", required=True, help="Container image")
+    p_remote.add_argument("--image", default=DEFAULT_REMOTE_IMAGE, help=f"Container image (default: {DEFAULT_REMOTE_IMAGE})")
     p_remote.add_argument("--disk-gb", type=int, required=True)
     p_remote.add_argument("--max-bid", type=float, default=None, help="Required for interruptible instances")
     p_remote.add_argument("--checkpoint-steps", type=int, default=200)
@@ -1069,6 +1135,12 @@ def main():
     p_remote_ssh.add_argument("--instance-id", type=int, required=True)
     p_remote_ssh.add_argument("--cmd", required=True, help="Command to run on instance")
 
+    # Pre-cache local
+    p_prec = subparsers.add_parser("precache-local", help="Pre-cache VAE latents and Qwen3 embeddings locally")
+    p_prec.add_argument("--job-file", required=True, help="Path to Job JSON")
+    p_prec.add_argument("--te-variants", type=int, default=16, help="Number of caption variants to pre-cache (default: 16)")
+    p_prec.add_argument("--no-update-job", action="store_true", help="Do not inject --skip_vae and --skip_text_encoder into Job JSON")
+
     # Pareto offers finder
     p_find = subparsers.add_parser("find-offers", help="Search and rank Pareto-optimal Vast.ai offers")
     p_find.add_argument("--gpu-name", default="RTX_5060_Ti", help="GPU name to search (default: RTX_5060_Ti)")
@@ -1080,8 +1152,8 @@ def main():
     p_remote_auto.add_argument("--concept", required=True)
     p_remote_auto.add_argument("--epochs", type=int, required=True)
     p_remote_auto.add_argument("--offer-id", type=int, default=None, help="Vast offer ID (omit to auto-pick Pareto-optimal offer)")
-    p_remote_auto.add_argument("--image", required=True)
-    p_remote_auto.add_argument("--disk-gb", type=int, required=True)
+    p_remote_auto.add_argument("--image", default=DEFAULT_REMOTE_IMAGE, help=f"Container image (default: {DEFAULT_REMOTE_IMAGE})")
+    p_remote_auto.add_argument("--disk-gb", type=int, default=30)
     p_remote_auto.add_argument("--rental-type", choices=("on-demand", "interruptible"), default="on-demand")
     p_remote_auto.add_argument("--max-bid", type=float, default=None)
     p_remote_auto.add_argument("--checkpoint-steps", type=int, default=200)
@@ -1120,6 +1192,8 @@ def main():
         watch_and_convert(job_id, args.concept, args.epochs)
     elif args.command == "find-offers":
         print_pareto_offers(args.gpu_name, args.max_dph)
+    elif args.command == "precache-local":
+        precache_local(args.job_file, te_variants=args.te_variants, update_job=not args.no_update_job)
     elif args.command == "remote-run":
         remote_run(args.job_file, args.rental_type, args.storage_prefix, args.offer_id,
                    args.image, args.disk_gb, args.max_bid, args.checkpoint_steps,
