@@ -183,7 +183,8 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 --optimizer_args weight_decay=0.1 decouple=True use_bias_correction=True d_coef=1.0 \
 --max_train_epochs="${EPOCHS}" \
   --save_every_n_epochs=1 \
-  --mixed_precision="bf16" \
+  --save_state \
+  --mixed_precision=bf16 \
   --save_precision="bf16" \
   --seed=2026 \
   --cache_latents \
