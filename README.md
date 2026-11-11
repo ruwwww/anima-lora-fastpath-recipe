@@ -189,6 +189,53 @@ python sd-scripts/anima_train_network.py \
 
 ---
 
+## Autonomous Remote Training on Vast.ai (Zero-Bandwidth & HF Cache)
+
+The repository provides an end-to-end autonomous remote training pipeline in [`anima_prep_train.py`](anima_prep_train.py), designed for cost-effective remote execution on Vast.ai (e.g. RTX 5060 Ti 16GB, RTX 4090, RTX 5080).
+
+### Key Architecture Features:
+
+1. **Cloud-Hosted JIT Compile Cache on Hugging Face:**
+   * Solves the `torch.compile` first-step compilation overhead (~45–60 seconds).
+   * Instances automatically restore pre-compiled TorchInductor and Triton cache archives directly from Hugging Face ([`ruwwww/diffusion_loras`](https://huggingface.co/ruwwww/diffusion_loras/blob/main/anima/cache_5060ti/anima_cache.tar.gz)) in **~3 seconds**.
+   * **Zero ISP Upload:** Home broadband upload bandwidth is completely bypassed; cache moves cloud-to-cloud via 1 Gbps datacentre links.
+   * **Zero Idle Disk Cost:** You can safely `destroy` remote instances after every run instead of paying monthly disk storage fees.
+
+2. **Zero-Bandwidth Guardrail Filtering:**
+   * Automatically targets host machines with **`inet_down_cost = 0.0`** (100% unmetered/free bandwidth).
+   * Prevents host network transit surcharges (avoiding predatory $40/TB egress fees).
+
+3. **High-Speed CDN Model Provisioning:**
+   * Instances download base models (Anima Base DiT 3.9 GB, Qwen3 text encoder 1.2 GB, Qwen VAE 240 MB) directly from the Hugging Face CDN in **~35 seconds** at ~100 MB/s.
+
+4. **Automated ComfyUI Conversion & Permission Handling:**
+   * Automatically pulls finished LoRA checkpoints to local storage, runs `convert_anima_lora_to_comfy.py`, and sets `chmod 664` for seamless ComfyUI web UI inference.
+
+### Quickstart CLI:
+
+```bash
+# 1. Full Autonomous Flow (Provision -> Wait SSH -> Sync -> Train -> Pull -> ComfyUI Convert -> Destroy)
+python anima_prep_train.py remote-auto \
+  --job-file /path/to/<concept>_<epochs>ep_job.json \
+  --concept <concept_name> \
+  --epochs <epochs> \
+  --offer-id <vast_offer_id> \
+  --image vastai/pytorch \
+  --disk-gb 35 \
+  --rental-type on-demand \
+  --finish-action destroy
+
+# 2. Modular Remote Controls
+python anima_prep_train.py remote-start --instance-id <ID>
+python anima_prep_train.py remote-provision --instance-id <ID> --job-file <job.json>
+python anima_prep_train.py remote-train --instance-id <ID> --job-file <job.json>
+python anima_prep_train.py remote-pull --instance-id <ID> --concept <concept> --epochs <epochs>
+python anima_prep_train.py remote-stop --instance-id <ID>
+python anima_prep_train.py remote-destroy --instance-id <ID>
+```
+
+---
+
 ## Critical Training Guidelines for Anima DiT
 
 1. **Avoid Subword Collision in Trigger Words:**
